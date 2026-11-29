@@ -38,111 +38,280 @@ namespace TwitchDownloaderCore
             _cacheDir = CacheDirectoryService.GetCacheDirectory(downloadOptions.TempFolder);
         }
 
-        private async Task<List<Comment>> DownloadSection(Range downloadRange, string videoId, DateTime videoCreatedAt, bool runToEnd, IProgress<int> downloadProgress, CancellationToken cancellationToken)
+private async Task<List<Comment>> DownloadSection(
+    Range downloadRange,
+    string videoId,
+    DateTime videoCreatedAt,
+    bool runToEnd,
+    IProgress<int> downloadProgress,
+    CancellationToken cancellationToken)
+{
+    var comments = new List<Comment>();
+
+    int videoStart = downloadRange.Start.Value;
+    int videoEnd = downloadRange.End.Value;
+    int videoDuration = videoEnd - videoStart;
+
+    double latestMessage = videoStart - 1;
+
+    // Offset requests are used initially and whenever a cursor chain
+    // terminates before this worker reaches its assigned range end.
+    bool useOffset = true;
+    int requestOffset = videoStart;
+    string cursor = "";
+
+    double errorCount = 0;
+    double nullCount = 0;
+
+    const int MAX_PREMATURE_END_RETRIES = 3;
+    int prematureEndCount = 0;
+
+    while (runToEnd || latestMessage < videoEnd)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        GqlCommentResponse commentResponse;
+
+        try
         {
-            var comments = new List<Comment>();
-            int videoStart = downloadRange.Start.Value;
-            int videoEnd = downloadRange.End.Value;
-            int videoDuration = videoEnd - videoStart;
-            double latestMessage = videoStart - 1;
-            bool isFirst = true;
-            string cursor = "";
-            double errorCount = 0;
-            double nullCount = 0;
-
-            while (runToEnd || latestMessage < videoEnd)
+            using var request = new HttpRequestMessage
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                Method = HttpMethod.Post
+            };
 
-                GqlCommentResponse commentResponse;
-                try
-                {
-                    var request = new HttpRequestMessage()
-                    {
-                        Method = HttpMethod.Post
-                    };
-
-                    if (isFirst)
-                    {
-                        request.Content = new StringContent(
-                            "{\"operationName\":\"VideoCommentsByOffsetOrCursor\",\"variables\":{\"videoID\":\"" + videoId + "\",\"contentOffsetSeconds\":" + videoStart + "},\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a\"}}}",
-                            Encoding.UTF8, "application/json");
-                    }
-                    else
-                    {
-                        request.Content = new StringContent(
-                            "{\"operationName\":\"VideoCommentsByOffsetOrCursor\",\"variables\":{\"videoID\":\"" + videoId + "\",\"cursor\":\"" + cursor + "\"},\"extensions\":{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a\"}}}",
-                            Encoding.UTF8, "application/json");
-                    }
-
-                    using (var httpResponse = await HttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false))
-                    {
-                        httpResponse.EnsureSuccessStatusCode();
-                        commentResponse = await httpResponse.Content.ReadFromJsonAsync<GqlCommentResponse>(options: null, cancellationToken);
-                    }
-                }
-                catch (HttpRequestException ex)
-                {
-                    if (++errorCount > 10)
-                    {
-                        throw;
-                    }
-
-                    _progress.LogVerbose($"Exception '{ex.Message}' thrown at {latestMessage}s ({cursor}) in range {downloadRange}. Current error factor: {errorCount}.");
-                    await Task.Delay((int)(1_000 * errorCount), cancellationToken);
-                    continue;
-                }
-
-                // video.comments can be null for some dumb reason
-                if (commentResponse.data.video.comments?.edges is null)
-                {
-                    if (++nullCount > 10)
-                    {
-                        throw new Exception("Received too many null comment lists. Try reducing your download threads.");
-                    }
-
-                    _progress.LogVerbose($"Received null comment list at {latestMessage}s ({cursor}) in range {downloadRange}. Current null factor: {nullCount}.");
-                    await Task.Delay((int)(100 * nullCount), cancellationToken);
-                    continue;
-                }
-
-                const double BACK_OFF_FACTOR = 0.1;
-                nullCount = Math.Max(0, nullCount - BACK_OFF_FACTOR);
-                errorCount = Math.Max(0, errorCount - BACK_OFF_FACTOR);
-
-                var convertedComments = ConvertComments(commentResponse.data.video, videoCreatedAt);
-                foreach (var comment in convertedComments)
-                {
-                    if (comment.content_offset_seconds >= videoStart && (runToEnd || comment.content_offset_seconds < videoEnd))
-                    {
-                        comments.Add(comment);
-                    }
-
-                    if (comment.content_offset_seconds > latestMessage)
-                    {
-                        latestMessage = comment.content_offset_seconds;
-                    }
-                }
-
-                if (!commentResponse.data.video.comments.pageInfo.hasNextPage)
-                    break;
-
-                cursor = commentResponse.data.video.comments.edges.Last().cursor;
-
-                var percent = (int)Math.Floor((latestMessage - videoStart) / videoDuration * 100);
-                if (runToEnd)
-                    percent = Math.Min(percent, 99);
-
-                downloadProgress.Report(percent);
-
-                if (isFirst)
-                {
-                    isFirst = false;
-                }
+            if (useOffset)
+            {
+                request.Content = new StringContent(
+                    "{\"operationName\":\"VideoCommentsByOffsetOrCursor\"," +
+                    "\"variables\":{\"videoID\":\"" + videoId +
+                    "\",\"contentOffsetSeconds\":" + requestOffset + "}," +
+                    "\"extensions\":{\"persistedQuery\":{\"version\":1," +
+                    "\"sha256Hash\":\"b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a\"}}}",
+                    Encoding.UTF8,
+                    "application/json");
+            }
+            else
+            {
+                request.Content = new StringContent(
+                    "{\"operationName\":\"VideoCommentsByOffsetOrCursor\"," +
+                    "\"variables\":{\"videoID\":\"" + videoId +
+                    "\",\"cursor\":\"" + cursor + "\"}," +
+                    "\"extensions\":{\"persistedQuery\":{\"version\":1," +
+                    "\"sha256Hash\":\"b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a\"}}}",
+                    Encoding.UTF8,
+                    "application/json");
             }
 
-            return comments;
+            using var httpResponse = await HttpClient.SendAsync(
+                request,
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellationToken).ConfigureAwait(false);
+
+            httpResponse.EnsureSuccessStatusCode();
+
+            commentResponse =
+                await httpResponse.Content.ReadFromJsonAsync<GqlCommentResponse>(
+                    options: null,
+                    cancellationToken)
+                ?? throw new InvalidDataException(
+                    $"Twitch returned an empty GraphQL response in range {downloadRange}.");
         }
+        catch (HttpRequestException ex)
+        {
+            if (++errorCount > 10)
+            {
+                throw;
+            }
+
+            _progress.LogVerbose(
+                $"Exception '{ex.Message}' thrown at {latestMessage}s " +
+                $"({cursor}) in range {downloadRange}. " +
+                $"Current error factor: {errorCount}.");
+
+            await Task.Delay(
+                (int)(1_000 * errorCount),
+                cancellationToken);
+
+            continue;
+        }
+
+        // Twitch can occasionally return video.comments as null.
+        var commentPage = commentResponse.data.video.comments;
+
+        if (commentPage?.edges is null)
+        {
+            if (++nullCount > 10)
+            {
+                throw new InvalidDataException(
+                    $"Received too many null comment lists at " +
+                    $"{latestMessage:F1}s in range {downloadRange}.");
+            }
+
+            _progress.LogVerbose(
+                $"Received null comment list at {latestMessage}s " +
+                $"({cursor}) in range {downloadRange}. " +
+                $"Current null factor: {nullCount}.");
+
+            await Task.Delay(
+                (int)(100 * nullCount),
+                cancellationToken);
+
+            continue;
+        }
+
+        const double BACK_OFF_FACTOR = 0.1;
+
+        nullCount = Math.Max(0, nullCount - BACK_OFF_FACTOR);
+        errorCount = Math.Max(0, errorCount - BACK_OFF_FACTOR);
+
+        var convertedComments = ConvertComments(
+            commentResponse.data.video,
+            videoCreatedAt);
+
+        foreach (var comment in convertedComments)
+        {
+            if (comment.content_offset_seconds >= videoStart &&
+                (runToEnd || comment.content_offset_seconds < videoEnd))
+            {
+                comments.Add(comment);
+            }
+
+            if (comment.content_offset_seconds > latestMessage)
+            {
+                latestMessage = comment.content_offset_seconds;
+            }
+        }
+
+        /*
+         * ConvertComments() may skip comments whose commenter was deleted.
+         * Such comments must still advance pagination progress; otherwise an
+         * otherwise valid page can appear not to have moved forward.
+         */
+        foreach (var edge in commentPage.edges)
+        {
+            if (edge.node.contentOffsetSeconds > latestMessage)
+            {
+                latestMessage = edge.node.contentOffsetSeconds;
+            }
+        }
+
+        bool assignedRangeComplete =
+            !runToEnd && latestMessage >= videoEnd;
+
+        if (assignedRangeComplete)
+        {
+            break;
+        }
+
+        if (!commentPage.pageInfo.hasNextPage)
+        {
+            /*
+             * For an untrimmed VOD's final worker, hasNextPage=false is the
+             * normal indication that Twitch reached the real end of chat.
+             */
+            if (runToEnd)
+            {
+                break;
+            }
+
+            /*
+             * Twitch claims that this cursor chain ended, but this worker has
+             * not reached its assigned end. Do not silently accept the partial
+             * result. Retry through a fresh offset-based query instead.
+             */
+            prematureEndCount++;
+
+            if (prematureEndCount > MAX_PREMATURE_END_RETRIES)
+            {
+                throw new InvalidDataException(
+                    $"Twitch prematurely ended chat pagination at " +
+                    $"{latestMessage:F1}s before range {downloadRange} " +
+                    $"was complete. Recovery failed after " +
+                    $"{MAX_PREMATURE_END_RETRIES} attempts. " +
+                    $"The incomplete chat was not accepted.");
+            }
+
+            int previousRequestOffset = requestOffset;
+
+            requestOffset = Math.Clamp(
+                (int)Math.Floor(latestMessage) + 1,
+                videoStart,
+                videoEnd - 1);
+
+            /*
+             * Ensure the recovery request moves forward. This also handles a
+             * terminal response containing no usable comments.
+             */
+            if (requestOffset <= previousRequestOffset)
+            {
+                requestOffset = Math.Min(
+                    previousRequestOffset + 1,
+                    videoEnd - 1);
+            }
+
+            _progress.LogVerbose(
+                $"Twitch reported the end of chat pagination at " +
+                $"{latestMessage:F1}s before range {downloadRange} was " +
+                $"complete. Retrying from offset {requestOffset}s " +
+                $"({prematureEndCount}/{MAX_PREMATURE_END_RETRIES}).");
+
+            useOffset = true;
+            cursor = "";
+
+            await Task.Delay(
+                500 * prematureEndCount,
+                cancellationToken);
+
+            continue;
+        }
+
+        if (commentPage.edges.Count == 0)
+        {
+            throw new InvalidDataException(
+                $"Twitch returned an empty comment page with " +
+                $"hasNextPage=true at {latestMessage:F1}s in range " +
+                $"{downloadRange}. No continuation cursor is available.");
+        }
+
+        string nextCursor = commentPage.edges[^1].cursor;
+
+        if (string.IsNullOrWhiteSpace(nextCursor))
+        {
+            throw new InvalidDataException(
+                $"Twitch returned hasNextPage=true but no continuation " +
+                $"cursor at {latestMessage:F1}s in range {downloadRange}.");
+        }
+
+        if (!useOffset &&
+            string.Equals(nextCursor, cursor, StringComparison.Ordinal))
+        {
+            throw new InvalidDataException(
+                $"Twitch returned the same continuation cursor twice at " +
+                $"{latestMessage:F1}s in range {downloadRange}. " +
+                $"Continuing would create an infinite pagination loop.");
+        }
+
+        cursor = nextCursor;
+        useOffset = false;
+
+        // A successful continuation page resets premature-end recovery.
+        prematureEndCount = 0;
+
+        int percent = videoDuration <= 0
+            ? 100
+            : (int)Math.Floor(
+                (latestMessage - videoStart) / videoDuration * 100);
+
+        if (runToEnd)
+        {
+            percent = Math.Min(percent, 99);
+        }
+
+        downloadProgress.Report(Math.Clamp(percent, 0, 100));
+    }
+
+    return comments;
+}
 
         private List<Comment> ConvertComments(CommentVideo video, DateTime videoCreatedAt)
         {
